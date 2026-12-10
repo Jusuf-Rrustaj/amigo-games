@@ -245,6 +245,8 @@ class Play extends Phaser.Scene {
     return c;
   }
   drawFlask(level) {
+    const key = Math.round(this.cx * 4) + ':' + level; // redraw only when the flask moved or its level changed
+    if (key === this.flaskKey) return; this.flaskKey = key;
     // Erlenmeyer flask: neck on top, cone widening to a flat base on the bench
     const x = this.cx, base = BENCH - 2, top = base - 92, neckW = 34, neckH = 26, bodyW = 64;
     const coneTop = top + neckH;
@@ -401,19 +403,21 @@ function startGame() {
 $('go').onclick = startGame;
 $('again').onclick = startGame;
 
-// Sharp text and shapes on phones: draw the game at the screen's real pixel density
-// (iPhones are 3x) instead of 480 px wide and letting the browser stretch it.
+// Sharp text and shapes on phones: draw the game at exactly the screen's real pixel count
+// (an iPhone shows this 480-wide game about 1170 pixels wide) instead of letting the browser stretch it.
+// Not more than that: extra pixels make the phone's GPU work harder and drop frames, for no visible gain.
 // Game code keeps using 480-wide world units; the camera zooms by R.
 let R = 1;
 const boot = () => {
   const shown = $('app').getBoundingClientRect().height / H;
-  R = Math.min(3, Math.max(1, Math.ceil((window.devicePixelRatio || 1) * shown - .05)));
+  R = Math.round(W * Math.min(3, Math.max(1, (window.devicePixelRatio || 1) * shown))) / W; // W * R is a whole number of pixels
   const F = Phaser.GameObjects.GameObjectFactory.prototype, text = F.text;
   F.text = function (x, y, t, style) { return text.call(this, x, y, t, Object.assign({}, style, { resolution: R })); };
   const game = new Phaser.Game({
-    type: Phaser.AUTO, parent: 'game', width: W * R, height: H * R, backgroundColor: '#f6f7f6',
+    type: Phaser.AUTO, parent: 'game', width: W * R, height: Math.round(H * R), backgroundColor: '#f6f7f6',
     scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
     input: { activePointers: 2 },
+    render: { antialiasGL: (window.devicePixelRatio || 1) < 2, powerPreference: 'high-performance' }, // multisampling is costly on phones and not needed on 2x+ screens
     audio: { noAudio: true },
     scene: [Play]
   });
