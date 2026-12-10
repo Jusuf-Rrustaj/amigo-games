@@ -92,15 +92,40 @@ const CARD_Y = 120 + (BIN_Y - BIN_H / 2 - 120) / 2;
 const $ = id => document.getElementById(id);
 // Sound effects, made in the browser with the Web Audio API (no audio files). Starts on the first tap.
 const SFX = (() => {
-  let ctx = null, master = null, muted = false, nbuf = null;
+  let ctx = null, master = null, muted = false, nbuf = null, keepAlive = null;
   try { muted = localStorage.getItem('games-muted') === '1'; } catch (e) {}
+  const iOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  // A tiny silent WAV. On older iPhones, looping it moves the page onto the media channel,
+  // which plays even when the Ring/Silent switch is set to silent (Web Audio alone does not).
+  const silentWav = () => {
+    const n = 800, b = new Uint8Array(44 + n), v = new DataView(b.buffer), w = (o, s) => [...s].forEach((c, i) => b[o + i] = c.charCodeAt(0));
+    w(0, 'RIFF'); v.setUint32(4, 36 + n, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, 8000, true); v.setUint32(28, 8000, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true); w(36, 'data'); v.setUint32(40, n, true);
+    b.fill(128, 44); return URL.createObjectURL(new Blob([b], { type: 'audio/wav' }));
+  };
+  // Must run inside a tap or key press: iOS only lets audio start from a real user gesture.
   const unlock = () => {
+    // iOS 17+: play like a media app, so the Ring/Silent switch does not mute the game.
+    try { if (navigator.audioSession && navigator.audioSession.type !== 'playback') navigator.audioSession.type = 'playback'; } catch (e) {}
     if (!ctx) {
       const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
       ctx = new AC(); master = ctx.createGain(); master.gain.value = muted ? 0 : .5; master.connect(ctx.destination);
     }
-    if (ctx.state === 'suspended') ctx.resume();
+    if (ctx.state !== 'running') { // 'suspended' before the first tap; 'interrupted' on iOS after a call or switching apps
+      const r = ctx.resume(); if (r && r.catch) r.catch(() => {});
+      // iOS only wakes the context if a sound actually starts during the gesture: play one silent sample.
+      const src = ctx.createBufferSource(); src.buffer = ctx.createBuffer(1, 1, 22050); src.connect(ctx.destination); src.start(0);
+    }
+    if (iOS && !navigator.audioSession && !keepAlive) {
+      keepAlive = new Audio(silentWav()); keepAlive.loop = true; keepAlive.setAttribute('playsinline', '');
+      const p = keepAlive.play(); if (p && p.catch) p.catch(() => { keepAlive = null; });
+    }
   };
+  document.addEventListener('visibilitychange', () => {
+    if (!ctx) return;
+    if (document.hidden) { ctx.suspend().catch(() => {}); if (keepAlive) keepAlive.pause(); }
+    else { ctx.resume().catch(() => {}); if (keepAlive) keepAlive.play().catch(() => {}); }
+  });
   const tone = (f, d, o = {}) => {
     if (!ctx || muted) return;
     const t = ctx.currentTime + (o.at || 0), osc = ctx.createOscillator(), g = ctx.createGain();
@@ -139,7 +164,8 @@ const sndBtn = document.getElementById('snd');
 const paintSnd = () => { sndBtn.classList.toggle('off', SFX.muted); sndBtn.setAttribute('aria-label', SFX.muted ? 'Turn sound on' : 'Turn sound off'); };
 paintSnd();
 sndBtn.onclick = () => { SFX.unlock(); SFX.toggle(); paintSnd(); if (!SFX.muted) SFX.click(); };
-document.addEventListener('pointerdown', SFX.unlock, { passive: true });
+// iOS only counts touchend, click and key presses as gestures that may start audio (not pointerdown).
+['pointerdown', 'touchend', 'click', 'keydown'].forEach(ev => document.addEventListener(ev, SFX.unlock, { passive: true, capture: true }));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 // [card, bin index, why]
@@ -192,6 +218,7 @@ const shuffle = a => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { c
 class Play extends Phaser.Scene {
   constructor() { super('play'); }
   create() {
+    this.cameras.main.setOrigin(0, 0).setZoom(R);
     this.bg();
     this.running = false; this.locked = true; this.card = null;
     const anton = { fontFamily: 'Anton, Impact, sans-serif', color: '#ffffff' };
@@ -201,20 +228,20 @@ class Play extends Phaser.Scene {
     this.bar = this.add.graphics().setDepth(8);
     this.bins = [0, 1].map(i => this.makeBin(i));
     this.drawBar(1);
-    this.input.on('pointerdown', p => { if (!this.card || this.locked) return; this.drag = { x0: p.x, y0: p.y, cx: this.card.x, cy: this.card.y }; });
+    this.input.on('pointerdown', p => { if (!this.card || this.locked) return; this.drag = { x0: p.worldX, y0: p.worldY, cx: this.card.x, cy: this.card.y }; });
     this.input.on('pointermove', p => {
       if (!this.drag || !this.card || this.locked || !p.isDown) return;
-      this.card.x = this.drag.cx + (p.x - this.drag.x0);
-      this.card.y = this.drag.cy + (p.y - this.drag.y0);
-      this.card.angle = Phaser.Math.Clamp((p.x - this.drag.x0) / 12, -12, 12);
+      this.card.x = this.drag.cx + (p.worldX - this.drag.x0);
+      this.card.y = this.drag.cy + (p.worldY - this.drag.y0);
+      this.card.angle = Phaser.Math.Clamp((p.worldX - this.drag.x0) / 12, -12, 12);
       this.hoverBin(this.card.x);
     });
     this.input.on('pointerup', p => {
       if (!this.drag || !this.card || this.locked) { this.drag = null; return; }
-      const dx = p.x - this.drag.x0, dy = p.y - this.drag.y0;
+      const dx = p.worldX - this.drag.x0, dy = p.worldY - this.drag.y0;
       this.drag = null;
       if (Math.abs(dx) > 50 || dy > 90) this.answer(this.card.x < W / 2 ? 0 : 1);
-      else if (Math.abs(dx) < 10 && Math.abs(dy) < 10) this.answer(p.x < W / 2 ? 0 : 1);
+      else if (Math.abs(dx) < 10 && Math.abs(dy) < 10) this.answer(p.worldX < W / 2 ? 0 : 1);
       else this.snapBack();
     });
     this.input.keyboard.on('keydown-LEFT', () => this.answer(0));
@@ -394,10 +421,19 @@ function startGame() {
 $('go').onclick = startGame;
 $('again').onclick = startGame;
 
+// Sharp text and shapes on phones: draw the game at the screen's real pixel density
+// (iPhones are 3x) instead of 480 px wide and letting the browser stretch it.
+// Game code keeps using 480-wide world units; the camera zooms by R.
+let R = 1;
 const boot = () => {
+  const shown = $('app').getBoundingClientRect().height / H;
+  R = Math.min(3, Math.max(1, Math.ceil((window.devicePixelRatio || 1) * shown - .05)));
+  const F = Phaser.GameObjects.GameObjectFactory.prototype, text = F.text;
+  F.text = function (x, y, t, style) { return text.call(this, x, y, t, Object.assign({}, style, { resolution: R })); };
   const game = new Phaser.Game({
-    type: Phaser.AUTO, parent: 'game', width: W, height: H, backgroundColor: '#17171a',
+    type: Phaser.AUTO, parent: 'game', width: W * R, height: H * R, backgroundColor: '#17171a',
     scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
+    audio: { noAudio: true },
     scene: [Play]
   });
   game.events.once('scene-ready', s => { scene = s; S = newState(); const b = $('go'); b.disabled = false; b.textContent = 'Play'; });
